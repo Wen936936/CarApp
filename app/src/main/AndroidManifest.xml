@@ -26,6 +26,24 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- rosbridge 连通性探针页：独立桌面图标"ROS 探针"，与主界面完全解耦。
+             configChanges：旋转屏幕时不重建 Activity，避免自检/按住过程被打断；
+             taskAffinity：单独任务栈，不和主界面叠在一起 -->
+        <activity
+            android:name=".RosbridgeProbeActivity"
+            android:exported="true"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+            android:label="ROS 探针"
+            android:screenOrientation="portrait"
+            android:taskAffinity="com.example.carapp.probe"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
     </application>
 
 </manifest>

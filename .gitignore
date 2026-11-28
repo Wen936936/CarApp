@@ -13,3 +13,9 @@
 .externalNativeBuild
 .cxx
 local.properties
+
+# 构建产物不进版本库：APK 体积大，且每次编译都会变
+app/release/
+探针_交付给负责人/*.apk
+*.apk
+*.aab

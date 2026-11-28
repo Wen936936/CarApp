@@ -46,6 +46,26 @@
             android:maxLines="2"
             android:ellipsize="end" />
 
+        <!-- 电池电压：浮在画面右上角，和左上角的 tvStatus 对称。
+             数据来自 ROS 话题 /battery_voltage（std_msgs/Float32），
+             没收到过就显示占位符，不做任何猜测 -->
+        <TextView
+            android:id="@+id/tvBattery"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="top|end"
+            android:layout_margin="12dp"
+            android:paddingStart="10dp"
+            android:paddingEnd="10dp"
+            android:paddingTop="4dp"
+            android:paddingBottom="4dp"
+            android:background="#80000000"
+            android:text="--"
+            android:textColor="@color/text_secondary"
+            android:textSize="12sp"
+            android:textStyle="bold"
+            android:contentDescription="电池电压" />
+
         <!-- 悬浮摇杆：固定在画面左下角，离屏幕边缘留 24dp 空隙 -->
         <io.github.controlwear.virtual.joystick.android.JoystickView
             android:id="@+id/joystick"
@@ -161,57 +181,6 @@
                             android:text="录像" />
 
                     </LinearLayout>
-
-                </LinearLayout>
-
-            </com.google.android.material.card.MaterialCardView>
-
-            <!-- ============ 底盘控制卡片（方向由左侧摇杆接管，这里只保留体感开关） ============ -->
-            <com.google.android.material.card.MaterialCardView
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_margin="8dp"
-                app:cardBackgroundColor="@color/bg_card"
-                app:cardCornerRadius="12dp"
-                app:cardElevation="0dp"
-                app:strokeColor="@color/border_color"
-                app:strokeWidth="1dp">
-
-                <LinearLayout
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:orientation="vertical"
-                    android:padding="12dp">
-
-                    <LinearLayout
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:orientation="horizontal"
-                        android:gravity="center_vertical"
-                        android:layout_marginBottom="8dp">
-
-                        <View
-                            android:layout_width="3dp"
-                            android:layout_height="16dp"
-                            android:background="@color/color_primary"
-                            android:layout_marginEnd="6dp" />
-
-                        <TextView
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:text="底盘控制"
-                            android:textColor="@color/color_primary"
-                            android:textSize="14sp"
-                            android:textStyle="bold" />
-
-                    </LinearLayout>
-
-                    <Switch
-                        android:id="@+id/swMotionControl"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:text="体感控制（倾斜手机）"
-                        android:textColor="@color/text_primary" />
 
                 </LinearLayout>
 
@@ -420,203 +389,14 @@
                         android:paddingEnd="24dp"
                         android:text="机械臂归位" />
 
-                    <!-- 6 个关节滑动条（base 与 p1~p5）：拖动中只更新右侧数值显示，松手后统一发送一次指令 -->
-                    <LinearLayout
+                    <!-- 3D 机械臂视图：由 SceneView（Filament 引擎）纯代码渲染，
+                         6 个关节用圆柱体/长方体拼装，父子节点带动旋转。
+                         第一步只做静态展示 + 姿态同步，拖拽交互后续再加。 -->
+                    <com.example.carapp.Arm3DView
+                        android:id="@+id/armView"
                         android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:orientation="horizontal"
-                        android:gravity="center_vertical"
-                        android:layout_marginBottom="4dp">
-
-                        <TextView
-                            android:layout_width="56dp"
-                            android:layout_height="wrap_content"
-                            android:text="base"
-                            android:textColor="@color/text_secondary"
-                            android:textSize="14sp" />
-
-                        <SeekBar
-                            android:id="@+id/seekBase"
-                            android:layout_width="0dp"
-                            android:layout_height="wrap_content"
-                            android:layout_weight="1"
-                            android:max="180"
-                            android:progress="90" />
-
-                        <TextView
-                            android:id="@+id/tvBaseValue"
-                            android:layout_width="48dp"
-                            android:layout_height="wrap_content"
-                            android:text="90"
-                            android:textColor="@color/text_primary"
-                            android:textSize="14sp"
-                            android:gravity="end" />
-
-                    </LinearLayout>
-
-                    <LinearLayout
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:orientation="horizontal"
-                        android:gravity="center_vertical"
-                        android:layout_marginBottom="4dp">
-
-                        <TextView
-                            android:layout_width="56dp"
-                            android:layout_height="wrap_content"
-                            android:text="p1"
-                            android:textColor="@color/text_secondary"
-                            android:textSize="14sp" />
-
-                        <SeekBar
-                            android:id="@+id/seekP1"
-                            android:layout_width="0dp"
-                            android:layout_height="wrap_content"
-                            android:layout_weight="1"
-                            android:max="180"
-                            android:progress="90" />
-
-                        <TextView
-                            android:id="@+id/tvP1Value"
-                            android:layout_width="48dp"
-                            android:layout_height="wrap_content"
-                            android:text="90"
-                            android:textColor="@color/text_primary"
-                            android:textSize="14sp"
-                            android:gravity="end" />
-
-                    </LinearLayout>
-
-                    <LinearLayout
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:orientation="horizontal"
-                        android:gravity="center_vertical"
-                        android:layout_marginBottom="4dp">
-
-                        <TextView
-                            android:layout_width="56dp"
-                            android:layout_height="wrap_content"
-                            android:text="p2"
-                            android:textColor="@color/text_secondary"
-                            android:textSize="14sp" />
-
-                        <SeekBar
-                            android:id="@+id/seekP2"
-                            android:layout_width="0dp"
-                            android:layout_height="wrap_content"
-                            android:layout_weight="1"
-                            android:max="180"
-                            android:progress="90" />
-
-                        <TextView
-                            android:id="@+id/tvP2Value"
-                            android:layout_width="48dp"
-                            android:layout_height="wrap_content"
-                            android:text="90"
-                            android:textColor="@color/text_primary"
-                            android:textSize="14sp"
-                            android:gravity="end" />
-
-                    </LinearLayout>
-
-                    <LinearLayout
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:orientation="horizontal"
-                        android:gravity="center_vertical"
-                        android:layout_marginBottom="4dp">
-
-                        <TextView
-                            android:layout_width="56dp"
-                            android:layout_height="wrap_content"
-                            android:text="p3"
-                            android:textColor="@color/text_secondary"
-                            android:textSize="14sp" />
-
-                        <SeekBar
-                            android:id="@+id/seekP3"
-                            android:layout_width="0dp"
-                            android:layout_height="wrap_content"
-                            android:layout_weight="1"
-                            android:max="180"
-                            android:progress="90" />
-
-                        <TextView
-                            android:id="@+id/tvP3Value"
-                            android:layout_width="48dp"
-                            android:layout_height="wrap_content"
-                            android:text="90"
-                            android:textColor="@color/text_primary"
-                            android:textSize="14sp"
-                            android:gravity="end" />
-
-                    </LinearLayout>
-
-                    <LinearLayout
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:orientation="horizontal"
-                        android:gravity="center_vertical"
-                        android:layout_marginBottom="4dp">
-
-                        <TextView
-                            android:layout_width="56dp"
-                            android:layout_height="wrap_content"
-                            android:text="p4"
-                            android:textColor="@color/text_secondary"
-                            android:textSize="14sp" />
-
-                        <SeekBar
-                            android:id="@+id/seekP4"
-                            android:layout_width="0dp"
-                            android:layout_height="wrap_content"
-                            android:layout_weight="1"
-                            android:max="180"
-                            android:progress="90" />
-
-                        <TextView
-                            android:id="@+id/tvP4Value"
-                            android:layout_width="48dp"
-                            android:layout_height="wrap_content"
-                            android:text="90"
-                            android:textColor="@color/text_primary"
-                            android:textSize="14sp"
-                            android:gravity="end" />
-
-                    </LinearLayout>
-
-                    <LinearLayout
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:orientation="horizontal"
-                        android:gravity="center_vertical">
-
-                        <TextView
-                            android:layout_width="56dp"
-                            android:layout_height="wrap_content"
-                            android:text="p5"
-                            android:textColor="@color/text_secondary"
-                            android:textSize="14sp" />
-
-                        <SeekBar
-                            android:id="@+id/seekP5"
-                            android:layout_width="0dp"
-                            android:layout_height="wrap_content"
-                            android:layout_weight="1"
-                            android:max="180"
-                            android:progress="90" />
-
-                        <TextView
-                            android:id="@+id/tvP5Value"
-                            android:layout_width="48dp"
-                            android:layout_height="wrap_content"
-                            android:text="90"
-                            android:textColor="@color/text_primary"
-                            android:textSize="14sp"
-                            android:gravity="end" />
-
-                    </LinearLayout>
+                        android:layout_height="240dp"
+                        android:layout_marginBottom="8dp" />
 
                 </LinearLayout>
 

@@ -1,0 +1,231 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- rosbridge 连通性探针页：顶部信息栏固定，下方整体可滚动 -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/probeRoot"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="#FFFFFF"
+    android:orientation="vertical">
+
+    <!-- 固定信息栏：版本号 / 安装时间 / 当前 IP / 回读条数，滚动时始终可见 -->
+    <TextView
+        android:id="@+id/tvHeader"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:background="#263238"
+        android:padding="6dp"
+        android:textColor="#FFFFFF"
+        android:textSize="12sp" />
+
+    <!-- 自检进度大字横幅：仅自检进行中显示，固定在顶部不随下方滚动 -->
+    <TextView
+        android:id="@+id/tvProgress"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:background="#C62828"
+        android:gravity="center"
+        android:padding="8dp"
+        android:textColor="#FFFFFF"
+        android:textSize="22sp"
+        android:textStyle="bold"
+        android:visibility="gone" />
+
+    <!-- 地址输入行：固定在顶部，不随下方滚动。竖屏下始终可见，避免需要往下翻才能填 IP -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:background="#ECEFF1"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingStart="12dp"
+        android:paddingTop="8dp"
+        android:paddingEnd="12dp"
+        android:paddingBottom="8dp">
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginEnd="8dp"
+            android:text="树莓派 IP"
+            android:textColor="#455A64"
+            android:textSize="13sp" />
+
+        <EditText
+            android:id="@+id/etUrl"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:hint="ws://IP:9090"
+            android:importantForAutofill="no"
+            android:imeOptions="flagNoExtractUi|actionDone"
+            android:inputType="textUri"
+            android:singleLine="true" />
+    </LinearLayout>
+
+    <!-- 竖屏上下排列：上面控制区（可滚动），下面日志区（独占剩余高度） -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:orientation="vertical">
+
+    <ScrollView
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="3"
+        android:fillViewport="false">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:padding="12dp">
+
+            <!-- 自检前的固定说明：时长按代码实际时序（含各步 sleep）按最坏情况计算 -->
+            <TextView
+                android:id="@+id/tvSelfTestWarn"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="#FFF3E0"
+                android:padding="8dp"
+                android:text="⚠ 点下去后小车会自己动：先前进一次停下，再前进约 2 秒停下。\n车会动的阶段共约 3.4 秒（第一次只发 1 帧，正常约 0.5 秒自停；若 0.5 秒超时保护没生效，最长会走约 1 秒，直到后面的零速帧才停）。连接顺利时全程约 4 秒，连接卡住时最长约 24 秒（卡住时车不动）。\n请先把车轮架空，或确认前方 2 米内无人无障碍。"
+                android:textColor="#BF360C"
+                android:textSize="13sp" />
+
+            <!-- 最显眼的一键自检按钮 -->
+            <Button
+                android:id="@+id/btnSelfTest"
+                android:layout_width="match_parent"
+                android:layout_height="72dp"
+                android:layout_marginTop="6dp"
+                android:backgroundTint="#2E7D32"
+                android:text="一键自检"
+                android:textColor="#FFFFFF"
+                android:textSize="24sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/tvSelfTest"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:textColor="#000000"
+                android:textSize="14sp" />
+
+            <Button
+                android:id="@+id/btnConnect"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="16dp"
+                android:backgroundTint="#CFD8DC"
+                android:text="连接"
+                android:textColor="#263238" />
+
+            <TextView
+                android:id="@+id/tvStatus"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:textColor="#000000"
+                android:textSize="14sp" />
+
+            <Button
+                android:id="@+id/btnSingle"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="12dp"
+                android:backgroundTint="#CFD8DC"
+                android:text="发一帧 0.3m/s"
+                android:textColor="#263238" />
+
+            <Button
+                android:id="@+id/btnHold"
+                android:layout_width="match_parent"
+                android:layout_height="72dp"
+                android:backgroundTint="#CFD8DC"
+                android:text="按住前进（松开即停）"
+                android:textColor="#263238" />
+
+            <Button
+                android:id="@+id/btnCopy"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="12dp"
+                android:backgroundTint="#CFD8DC"
+                android:text="复制测试报告"
+                android:textColor="#263238" />
+        </LinearLayout>
+    </ScrollView>
+
+    <!-- 急停固定条：不随中间区域滚动，任何时候都能一伸手按到 -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:paddingStart="12dp"
+        android:paddingTop="4dp"
+        android:paddingEnd="12dp"
+        android:paddingBottom="4dp">
+
+        <Button
+            android:id="@+id/btnEstop"
+            android:layout_width="match_parent"
+            android:layout_height="56dp"
+            android:backgroundTint="#C62828"
+            android:text="急停（点一次锁死，再点解除）"
+            android:textColor="#FFFFFF"
+            android:textSize="18sp"
+            android:textStyle="bold" />
+    </LinearLayout>
+
+    <!-- 下方：日志区 -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="2"
+        android:orientation="vertical"
+        android:padding="8dp">
+
+        <!-- 日志标题 + “只看关键”开关（默认开） -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <TextView
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="消息日志（最近 50 条，新的在上）"
+                android:textColor="#455A64"
+                android:textSize="13sp" />
+
+            <androidx.appcompat.widget.SwitchCompat
+                android:id="@+id/swKeyOnly"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:checked="true"
+                android:text="只看关键  "
+                android:textSize="13sp" />
+        </LinearLayout>
+
+        <!-- 日志自己滚动，高度占满右栏 -->
+        <ScrollView
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_marginTop="4dp"
+            android:layout_weight="1"
+            android:background="#F5F5F5">
+
+            <TextView
+                android:id="@+id/tvLog"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:fontFamily="monospace"
+                android:padding="6dp"
+                android:textColor="#000000"
+                android:textSize="11sp" />
+        </ScrollView>
+    </LinearLayout>
+    </LinearLayout>
+</LinearLayout>

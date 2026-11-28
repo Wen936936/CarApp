@@ -1,7 +1,6 @@
 package com.example.carapp
 
 import android.content.ContentValues
-import android.content.pm.ActivityInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
@@ -9,10 +8,6 @@ import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.drawable.BitmapDrawable
-import android.hardware.Sensor
-import android.hardware.SensorEvent
-import android.hardware.SensorEventListener
-import android.hardware.SensorManager
 import android.os.Bundle
 import android.os.Build
 import android.os.Environment
@@ -27,7 +22,6 @@ import android.view.View
 import android.widget.Button
 import android.widget.EditText
 import android.widget.ImageView
-import android.widget.SeekBar
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
@@ -44,8 +38,6 @@ import okhttp3.Callback
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
@@ -53,6 +45,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.util.Locale
 
 /**
  * 录制的单个动作
@@ -68,11 +61,20 @@ data class RecordedAction(
 
 /**
  * 小车控制主界面
- * 通过 OkHttp 向后端发送 GET 请求控制小车前进、后退、停止、左转、右转
- * 同时通过 WebSocket 接收后端推送的摄像头图像并实时显示
- * 另外通过 WebSocket 接收 AI 回复，并用 POST 把聊天文字发送给 AI
+ * 控制指令直接通过 RosbridgeClient 发到树莓派的 rosbridge（ws://ip:9090），
+ * 不再经过 SpringBoot 后端；摄像头画面暂时仍走老的 WebSocket 推流。
  */
-class MainActivity : AppCompatActivity(), SensorEventListener {
+
+/** 3S 锂电警戒线：低于此值保护板随时可能切断，必须提示换电池 */
+private const val BATTERY_CRITICAL_V = 10.5
+
+/** 3S 锂电标称电压：低于它说明电量已过半，提醒换电但不报警 */
+private const val BATTERY_LOW_V = 11.1
+
+/** 电压 UI 刷新间隔，避免话题高频推送时反复重绘 */
+private const val BATTERY_UI_MIN_GAP_MS = 200L
+
+class MainActivity : AppCompatActivity() {
 
     // OkHttp 客户端，全局复用一个实例，避免重复创建连接池
     private val client = OkHttpClient()
@@ -80,11 +82,12 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     // 摄像头 WebSocket 连接实例，便于在页面销毁时关闭
     private var cameraWebSocket: WebSocket? = null
 
-    // AI 对话 WebSocket 连接实例，同样在页面销毁时关闭
-    private var chatWebSocket: WebSocket? = null
-
     private lateinit var tvStatus: TextView
+    private lateinit var tvBattery: TextView
     private lateinit var ivCamera: ImageView
+
+    // 电池电压 UI 的上次刷新时刻，用来限制刷新频率
+    private var lastBatteryUiAt = 0L
     private lateinit var btnBuzzer: Button
     private lateinit var tvChatLog: TextView
     private lateinit var etChatInput: EditText
@@ -140,57 +143,39 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
     }
 
-    // ============ 体感控制相关 ============
-
-    // 传感器管理器，用来取得加速度传感器并注册/注销监听
-    private lateinit var sensorManager: SensorManager
-
-    // 加速度传感器对象，设备不支持时为 null
-    private var accelerometer: Sensor? = null
-
-    // 体感控制开关
-    private lateinit var swMotionControl: Switch
-
-    // 上一次实际发出的体感指令，用于防抖：算出的指令和它相同就不重复发请求
-    private var lastMotionCommand: String? = null
-
     // ============ 横屏摇杆：全向模拟量控制 ============
-
-    // 摇杆心跳的发送间隔（毫秒）。100ms 即 20Hz，后端按固定频率刷新底盘速度
-    private val joystickHeartbeatMs = 100L
-
-    // 摇杆“心跳”的 Handler 与任务：只要手指按在摇杆上，就每 100ms 把当前 x/y 发一次，
-    // 后端靠这个持续的心跳维持底盘速度，松手后心跳一停，底盘由 App 显式发的 (0,0) 急停
-    private val joystickHandler = Handler(Looper.getMainLooper())
 
     // 摇杆当前坐标，范围 -100~100：
     // x 为横向分量，右正左负；y 为纵向分量，上正下负（即上=前进、下=后退）
     private var joystickX = 0
     private var joystickY = 0
 
-    // 心跳是否在运行中，等价于“手指是否按在摇杆上”
+    // 是否已经推出位移（等价于"手指按在摇杆上且不在原点"）。
+    // 真正的 20Hz 持续发布由 RosbridgeClient 内部的心跳维护，这里只负责判断该开始还是该停。
     private var isJoystickActive = false
 
-    // 心跳任务：发送当前坐标后把自己再排下一次，形成 100ms 的循环
-    private val joystickTask = object : Runnable {
-        override fun run() {
-            // 松手时已经把任务移除了，这里再判一次标志位做兜底，避免停不下来
-            if (!isJoystickActive) return
-            sendMotion(joystickX, joystickY)
-            joystickHandler.postDelayed(this, joystickHeartbeatMs)
-        }
-    }
+    // 直连树莓派 rosbridge 的客户端，替代原来的 SpringBoot 后端网络层
+    private lateinit var ros: RosbridgeClient
+
+    // 一次性方向指令的自动停车定时器（动作回放用）。
+    // 直连后没有后端那层 0.8 秒租约了，所以这里自己补一个：
+    // 发一次方向就走一小段然后停，否则回放里一条 forward 会让车一直跑下去。
+    private val pulseHandler = Handler(Looper.getMainLooper())
+    private val pulseStop = Runnable { if (::ros.isInitialized) ros.stopMotion() }
+
+    /** 回放里"走一下"的持续时长，与原来后端的 CMD_HOLD_MS 保持一致 */
+    private val pulseDurationMs = 800L
 
     // 喇叭当前是否处于响的状态，用于点击按钮时在 响/停 之间切换
     private var isBuzzerOn = false
 
-    // 机械臂 6 个关节滑动条的引用，松手发指令时需要一次性读取这 6 个的当前进度
-    private lateinit var seekBase: SeekBar
-    private lateinit var seekP1: SeekBar
-    private lateinit var seekP2: SeekBar
-    private lateinit var seekP3: SeekBar
-    private lateinit var seekP4: SeekBar
-    private lateinit var seekP5: SeekBar
+    // 机械臂 3D 视图：纯代码渲染的 6 关节模型，替代原来的 6 个滑动条
+    private lateinit var armView: Arm3DView
+
+    // 机械臂 6 个关节的当前真实角度（顺序：base、p1、p2、p3、p4、p5，单位度）
+    // null 表示还没从后端 /car/arm/status 拿到真实姿态：
+    // 这种情况下禁止发送任何机械臂指令，避免把 App 里的默认值当成真实角度把机械臂拽走
+    private var armAngles: FloatArray? = null
 
     // ============ 相机基本功能相关 ============
 
@@ -267,6 +252,20 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     }
 
     /**
+     * 直连 rosbridge 的地址：ws://<树莓派 IP>:9090
+     *
+     * 优先读单独存的 ros_url；没存过就用后端地址里的主机名推一个。
+     * 这样在设置里只要改一次 IP，所有链路（控制、视频）都跟着走，不用改两处。
+     */
+    private fun loadRosUrl(): String {
+        val prefs = getSharedPreferences("car_app_prefs", MODE_PRIVATE)
+        val saved = prefs.getString("ros_url", null)
+        if (!saved.isNullOrBlank()) return saved.trim()
+        val host = loadBaseUrl().toHttpUrlOrNull()?.host ?: "192.168.43.50"
+        return "ws://$host:9090"
+    }
+
+    /**
      * 解析地址，解析失败时只弹 Toast 提示，不再让 OkHttp 抛 IllegalArgumentException 闪退
      * 返回 true 表示可以继续发请求
      */
@@ -301,10 +300,22 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
      * 弹出设置对话框，让用户输入后端地址（如 http://192.168.0.105:8080）并保存到 SharedPreferences
      * 因为 WebSocket 连接和各处请求地址都是运行时读取，保存后仍提示需要重启 App，避免已建立的连接行为不一致
      */
+    /** 从已保存的地址里取出主机名，用于设置框回填和推导直连地址 */
+    private fun currentHost(): String =
+        loadBaseUrl().toHttpUrlOrNull()?.host ?: "192.168.43.50"
+
+    /**
+     * 设置对话框：只让用户填树莓派的 IP，端口由程序按用途补全。
+     *
+     * 直连之后用到的地址有两个端口，但都是同一台机器：
+     * - 控制（rosbridge）：9090
+     * - 视频/地图等旧接口：8080
+     * 让用户填两个地址既容易填错，也容易只改了一处，所以这里统一成"填 IP"。
+     */
     private fun showSettingsDialog() {
         val editText = EditText(this)
-        editText.setText(loadBaseUrl())
-        editText.hint = "例如 http://192.168.0.105:8080"
+        editText.setText(currentHost())
+        editText.hint = "例如 192.168.43.50"
         // 强制白底黑字：弹窗底色随系统日/夜模式变化，只固定文字颜色会在深色弹窗上变成黑底黑字，
         // 所以连背景一起固定成白底，保证任何主题下输入内容都清晰可见
         editText.setTextColor(Color.BLACK)
@@ -315,20 +326,32 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         editText.setPadding(padding, padding, padding, padding)
 
         AlertDialog.Builder(this)
-            .setTitle("设置后端地址")
+            .setTitle("设置树莓派 IP")
             .setView(editText)
-            .setPositiveButton("保存") { _, _ ->
-                // 只去掉首尾空格，协议头交给 normalizeBaseUrl 处理，其余原样保存
-                val input = editText.text.toString().trim()
-                if (input.isEmpty()) {
-                    Toast.makeText(this, "地址不能为空", Toast.LENGTH_SHORT).show()
+            .setPositiveButton("保存并重连") { _, _ ->
+                // 容错：允许用户粘进 http:// 前缀、端口或路径，这里只取主机名
+                val host = editText.text.toString().trim()
+                    .removePrefix("http://").removePrefix("https://")
+                    .removePrefix("ws://").removePrefix("wss://")
+                    .substringBefore("/").substringBefore(":")
+
+                if (!Regex("""^\d{1,3}(\.\d{1,3}){3}$""").matches(host)) {
+                    Toast.makeText(this, "IP 格式不对，应该像 192.168.43.50", Toast.LENGTH_LONG).show()
                     return@setPositiveButton
                 }
+
                 getSharedPreferences("car_app_prefs", MODE_PRIVATE)
                     .edit()
-                    .putString("base_url", normalizeBaseUrl(input))
+                    .putString("base_url", "http://$host:8080")
+                    .putString("ros_url", "ws://$host:9090")
                     .apply()
-                Toast.makeText(this, "已保存，重启 App 后生效", Toast.LENGTH_SHORT).show()
+
+                // 立即用新地址重连，不要求用户手动杀掉 App
+                if (::ros.isInitialized) {
+                    ros.stopMotion()
+                    ros.connect("ws://$host:9090")
+                }
+                Toast.makeText(this, "已保存，正在连接 $host", Toast.LENGTH_SHORT).show()
             }
             .setNegativeButton("取消", null)
             .show()
@@ -371,9 +394,51 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
 
         tvStatus = findViewById(R.id.tvStatus)
+        tvBattery = findViewById(R.id.tvBattery)
         ivCamera = findViewById(R.id.ivCamera)
 
-        // 方向控制全部交给左侧悬浮摇杆：按住拖动期间按 20Hz 发 x/y 模拟量，松手立即发 (0,0) 急停
+        // ============ 建立直连 ============
+        // 取代原来的 SpringBoot 后端：所有控制指令直接发到树莓派的 rosbridge。
+        // 连接是异步的，这里先发起，连上之前摇杆会提示"未连接"，不会静默失败。
+        ros = RosbridgeClient(object : RosbridgeClient.Listener {
+            override fun onStateChanged(state: RosbridgeClient.State, detail: String) {
+                when (state) {
+                    RosbridgeClient.State.CONNECTED -> {
+                        tvStatus.text = "已连接 ${loadRosUrl()}"
+                        // 连上之后立刻拉一次机械臂真实姿态，拿不到就一直保持灰色
+                        ros.freshArmAngles()?.let { applyArmAngles(it) }
+                    }
+                    RosbridgeClient.State.CONNECTING -> tvStatus.text = detail.ifEmpty { "正在连接…" }
+                    RosbridgeClient.State.CLOSED -> {
+                        tvStatus.text = "未连接：$detail"
+                        // 断线后电压读数已经失效，清掉，避免用户拿旧数字判断电量
+                        resetBatteryDisplay()
+                    }
+                    RosbridgeClient.State.IDLE -> Unit
+                }
+            }
+
+            override fun onArmFeedback(angles: FloatArray) {
+                applyArmAngles(angles)
+            }
+
+            override fun onArmOnline(online: Boolean) {
+                // 机械臂掉线时不点亮模型，避免界面给出"可以操作"的错误暗示
+                armView.setConnected(online && ros.freshArmAngles() != null)
+            }
+
+            override fun onBatteryVoltage(volts: Double) {
+                updateBatteryDisplay(volts)
+            }
+
+            override fun onAiReply(text: String) {
+                appendChatLog("AI：$text")
+            }
+        })
+        // 注意：真正建连放在 onCreate 末尾，此时所有控件都已绑定，
+        // 连接回调可以安全地更新 UI
+
+        // 方向控制全部交给左侧悬浮摇杆：拖动时更新目标速度，松手停心跳并连发 3 帧零速
         bindJoystick()
         // LED 颜色按钮：红、绿、蓝、白、关
         findViewById<Button>(R.id.btnLedRed).setOnClickListener { sendLedColor("red") }
@@ -399,34 +464,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         // 机械臂归位按钮：让机械臂回到预设初始姿态
         findViewById<Button>(R.id.btnArmReset).setOnClickListener { sendArmReset() }
 
-        // ============ 体感控制：倾斜手机控制方向 ============
-        // 取系统传感器服务与加速度传感器，设备没有该传感器时 accelerometer 为 null
-        sensorManager = getSystemService(SENSOR_SERVICE) as SensorManager
-        accelerometer = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
-        swMotionControl = findViewById(R.id.swMotionControl)
-        swMotionControl.setOnCheckedChangeListener { _, isChecked ->
-            if (isChecked) {
-                // 打开体感前先锁定当前屏幕方向：
-                // 横竖屏切换时加速度传感器的 x/y 轴含义会跟着屏幕一起变，
-                // 倾斜判断会瞬间反转，导致小车乱动。
-                // SCREEN_ORIENTATION_LOCKED 表示锁定在设置这一刻的方向（API 18+）
-                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LOCKED
-                startMotionControl()
-            } else {
-                // 关闭体感后恢复横屏：SCREEN_ORIENTATION_LANDSCAPE 与 Manifest 里的设置一致，
-                // 不能再用 SENSOR，否则会重新允许竖屏
-                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
-                stopMotionControl()
-            }
-        }
-
-        // 机械臂 6 个关节滑动条（base、p1~p5）：拖动中只更新数值显示，松手后统一发送一次指令
-        seekBase = bindArmSeekBar(R.id.seekBase, R.id.tvBaseValue)
-        seekP1 = bindArmSeekBar(R.id.seekP1, R.id.tvP1Value)
-        seekP2 = bindArmSeekBar(R.id.seekP2, R.id.tvP2Value)
-        seekP3 = bindArmSeekBar(R.id.seekP3, R.id.tvP3Value)
-        seekP4 = bindArmSeekBar(R.id.seekP4, R.id.tvP4Value)
-        seekP5 = bindArmSeekBar(R.id.seekP5, R.id.tvP5Value)
+        // 机械臂 3D 视图：构造时先按"未连接"的灰色状态渲染，
+        // 启动时绝不下发任何机械臂指令，等 /car/arm/status 返回真实角度后再点亮模型
+        armView = findViewById(R.id.armView)
 
         // AI 对话区域：聊天记录框允许内部滚动，输入框与发送按钮绑定点击事件
         tvChatLog = findViewById(R.id.tvChatLog)
@@ -462,8 +502,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         // 页面创建时连接摄像头 WebSocket，开始接收图像推送
         connectCameraWebSocket()
 
-        // 页面创建时连接 AI 对话 WebSocket，开始接收 AI 回复
-        connectChatWebSocket()
+        // AI 回复不再走独立 WebSocket：直连后由 RosbridgeClient 订阅 /ai/reply，
+        // 通过 onAiReply 回调追加到聊天记录
 
         // ============ 相机基本功能：缩放 / 拍照 / 录像 ============
         // 放大：在当前倍数上乘 1.2
@@ -482,6 +522,57 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         // 横竖屏旋转会重建 Activity（走正常的 onCreate 流程，layout-land 才能被自动选中），
         // 这里把上次 onSaveInstanceState 存的聊天记录/巡逻点/机械臂滑动条数值找回来，避免被重置
         restoreState(savedInstanceState)
+
+        // 机械臂姿态改为直连后由 /arm/feedback 实时回读（onArmFeedback 里处理），
+        // 不再轮询后端 /car/arm/status。拿不到回读就一直保持灰色，绝不发任何控制指令。
+
+        // 最后建连：此时所有控件都已绑定，连接回调可以安全地更新 UI
+        ros.connect(loadRosUrl())
+    }
+
+    /**
+     * 更新画面右上角的电池电压。
+     *
+     * 阈值按 3S 锂电标定（11.1V 标称 / 12.6V 满电）：
+     *   > 11.1V      青色，电量充足
+     *   10.5 ~ 11.1V 橙色，电量偏低，该准备换电池
+     *   < 10.5V      红色，保护板随时可能切断，必须马上收车
+     *
+     * 电机启动瞬间会带载掉压 0.3~0.8V，所以阈值没有贴着标称电压设，
+     * 否则满电的车一加速就报警。
+     */
+    private fun updateBatteryDisplay(volts: Double) {
+        // 0 表示这一轮没有有效读数（话题还没出现 / 发布端异常），保持原样不覆盖
+        if (volts <= 0) return
+
+        val now = System.currentTimeMillis()
+        if (now - lastBatteryUiAt < BATTERY_UI_MIN_GAP_MS) return
+        lastBatteryUiAt = now
+
+        val colorRes = when {
+            volts < BATTERY_CRITICAL_V -> R.color.battery_danger
+            volts < BATTERY_LOW_V -> R.color.battery_warn
+            else -> R.color.color_primary
+        }
+        tvBattery.text = String.format(Locale.US, "%.1fV", volts)
+        tvBattery.setTextColor(ContextCompat.getColor(this, colorRes))
+    }
+
+    /** 断线或从未连上时把电压清成 "--"，不留在屏上误导判断 */
+    private fun resetBatteryDisplay() {
+        lastBatteryUiAt = 0L
+        tvBattery.text = "--"
+        tvBattery.setTextColor(ContextCompat.getColor(this, R.color.text_secondary))
+    }
+
+    /**
+     * 应用一帧机械臂回读：缓存角度、更新 3D 模型。
+     * 回调由 RosbridgeClient 在主线程触发，可以直接操作控件。
+     */
+    private fun applyArmAngles(angles: FloatArray) {
+        armAngles = angles
+        armView.applyPose(angles)
+        armView.setConnected(true)
     }
 
     /**
@@ -501,12 +592,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         // 是否正在巡逻、巡逻到第几个点，也要存下来，否则旋转屏幕重建 Activity 后巡逻循环会被打断
         outState.putBoolean("is_patrolling", isPatrolling)
         outState.putInt("patrol_index", patrolIndex)
-        outState.putInt("seek_base", seekBase.progress)
-        outState.putInt("seek_p1", seekP1.progress)
-        outState.putInt("seek_p2", seekP2.progress)
-        outState.putInt("seek_p3", seekP3.progress)
-        outState.putInt("seek_p4", seekP4.progress)
-        outState.putInt("seek_p5", seekP5.progress)
+        // 机械臂角度：只有拿到过真实角度才存，没拿到就存 null，
+        // 旋转屏幕后继续保持"等待硬件连接"状态，绝不用默认值顶替
+        outState.putFloatArray("arm_angles", armAngles)
         // 已录制的动作列表序列化成 JSON 字符串存进 Bundle，旋转后在 restoreState 里还原
         outState.putString("recorded_actions", serializeRecordedActions())
     }
@@ -540,13 +628,15 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             patrolHandler.post(patrolTask)
         }
 
-        // 设置 progress 会触发 bindArmSeekBar 里注册的 onProgressChanged 监听，数字 TextView 跟着自动刷新
-        seekBase.progress = savedInstanceState.getInt("seek_base", seekBase.progress)
-        seekP1.progress = savedInstanceState.getInt("seek_p1", seekP1.progress)
-        seekP2.progress = savedInstanceState.getInt("seek_p2", seekP2.progress)
-        seekP3.progress = savedInstanceState.getInt("seek_p3", seekP3.progress)
-        seekP4.progress = savedInstanceState.getInt("seek_p4", seekP4.progress)
-        seekP5.progress = savedInstanceState.getInt("seek_p5", seekP5.progress)
+        // 还原机械臂角度：只有旋转前确实拿到过真实角度才恢复；
+        // 恢复后模型直接点亮，否则保持构造时的灰色"等待硬件连接"状态
+        savedInstanceState.getFloatArray("arm_angles")?.let { angles ->
+            if (angles.size == Arm3DView.JOINT_COUNT) {
+                armAngles = angles
+                armView.applyPose(angles)
+                armView.setConnected(true)
+            }
+        }
 
         // 还原"已录制的动作列表"：旋转前录了哪些动作，旋转后原样找回，并刷新 tvRecordLog 显示
         val recordedJson = savedInstanceState.getString("recorded_actions")
@@ -994,45 +1084,25 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
      * 发送导航目标点：POST /car/nav/goal?x=xxx&y=yyy
      * 当前后端为占位实现，会返回“导航功能开发中”，这里把返回内容显示到 tvMapStatus
      */
+    /**
+     * 发送导航目标点。
+     *
+     * ⚠️ 真机目前**没有部署 nav2**，`/goal_pose` 上没有接收方，发出去不会有任何效果。
+     * 这里按标准 PoseStamped 格式发出，等导航栈部署后即可生效，不用再改 App。
+     *
+     * 另一个待确认点：x/y 现在是地图上的像素坐标，这里直接当米用。
+     * 真实地图有分辨率（米/像素），nav2 部署后需要按它换算，否则目标点会偏。
+     */
     private fun sendNavGoal(x: Int, y: Int) {
-        val url = "${loadBaseUrl()}/car/nav/goal?x=$x&y=$y"
-        if (!checkUrl(url, tvMapStatus)) return
-
-        val emptyBody = "".toRequestBody(null)
-
-        try {
-            val request = Request.Builder()
-                .url(url)
-                .post(emptyBody)
-                .build()
-
-            // 使用异步请求，避免阻塞主线程
-            client.newCall(request).enqueue(object : Callback {
-
-                // 网络异常、连接失败等情况的回调
-                override fun onFailure(call: Call, e: IOException) {
-                    runOnUiThread {
-                        tvMapStatus.text = "导航目标点($x,$y)发送失败：${e.message}"
-                    }
-                }
-
-                override fun onResponse(call: Call, response: Response) {
-                    response.use { res ->
-                        val body = res.body?.string() ?: ""
-                        runOnUiThread {
-                            tvMapStatus.text = if (res.isSuccessful) {
-                                "导航目标点($x,$y)：$body"
-                            } else {
-                                "导航目标点($x,$y)发送失败，状态码：${res.code}"
-                            }
-                        }
-                    }
-                }
-            })
-        } catch (e: Exception) {
-            // 捕获构建请求或发起请求过程中可能出现的异常
-            tvMapStatus.text = "导航请求异常：${e.message}"
+        if (!ros.isConnected()) {
+            tvMapStatus.text = "未连接，目标点没有发出去"
+            return
         }
+        val msg = """{"header":{"frame_id":"map"},""" +
+            """"pose":{"position":{"x":${x.toDouble()},"y":${y.toDouble()},"z":0.0},""" +
+            """"orientation":{"x":0.0,"y":0.0,"z":0.0,"w":1.0}}}"""
+        ros.publishRaw("/goal_pose", "geometry_msgs/msg/PoseStamped", msg)
+        tvMapStatus.text = "目标点($x,$y)已发布（真机未部署导航，暂不生效）"
     }
 
     /**
@@ -1162,85 +1232,14 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             "led" -> sendLedColor(action.params)
             "arm" -> {
                 val values = action.params.split(",").mapNotNull { it.trim().toIntOrNull() }
-                if (values.size == 6) {
-                    // 同步更新滑动条显示，让界面看起来和回放的机械臂姿态一致
-                    seekBase.progress = values[0]
-                    seekP1.progress = values[1]
-                    seekP2.progress = values[2]
-                    seekP3.progress = values[3]
-                    seekP4.progress = values[4]
-                    seekP5.progress = values[5]
-                    sendArmPose(values[0], values[1], values[2], values[3], values[4], values[5])
+                if (values.size == Arm3DView.JOINT_COUNT) {
+                    // 回放时先同步 3D 模型姿态，再发送指令，界面和实际动作保持一致
+                    val angles = FloatArray(Arm3DView.JOINT_COUNT) { values[it].toFloat() }
+                    armAngles = angles
+                    armView.applyPose(angles)
+                    sendArmPose(angles)
                 }
             }
-        }
-    }
-
-    /**
-     * 连接 AI 对话 WebSocket，接收后端推送的 AI 回复并追加到聊天记录
-     * 消息格式约定为 JSON：{"text": "AI 回复内容"}
-     */
-    private fun connectChatWebSocket() {
-        val wsUrl = loadWsUrl("/ws/chat")
-        if (!checkUrl(wsUrl)) return
-
-        try {
-            val request = Request.Builder()
-                .url(wsUrl)
-                .build()
-
-            chatWebSocket = client.newWebSocket(request, object : WebSocketListener() {
-
-                // 连接建立成功
-                override fun onOpen(webSocket: WebSocket, response: Response) {
-                    runOnUiThread {
-                        Toast.makeText(this@MainActivity, "AI 对话已连接", Toast.LENGTH_SHORT).show()
-                    }
-                }
-
-                // 收到文本消息，解析嵌套 JSON 里的 msg.text 并追加到聊天记录
-                // 后端推送格式：{"op":"publish","topic":"/ai/reply","msg":{"text":"...","action":""}}
-                override fun onMessage(webSocket: WebSocket, text: String) {
-                    try {
-                        val json = JSONObject(text)
-
-                        // 同一条连接上可能推送多个 topic 的消息，只处理 AI 回复
-                        if (json.optString("topic") != "/ai/reply") {
-                            Log.d("ChatWS", "忽略非 AI 回复消息：$text")
-                            return
-                        }
-
-                        // 回复内容嵌在 msg 对象里，msg 不存在（如错误消息）时直接跳过
-                        val msg = json.optJSONObject("msg") ?: return
-                        val aiText = msg.optString("text")
-                        if (aiText.isEmpty()) return
-
-                        // action 字段后端已自动执行，App 端不需要再调用任何指令接口，
-                        // 这里只是在聊天记录里把具体执行的动作附带展示出来，方便确认
-                        val action = msg.optString("action")
-                        val displayLine = if (action.isNotEmpty()) {
-                            "AI：$aiText（动作：$action）"
-                        } else {
-                            "AI：$aiText"
-                        }
-
-                        runOnUiThread { appendChatLog(displayLine) }
-                    } catch (e: Exception) {
-                        // 解析失败时记录日志，避免单条异常消息导致连接中断
-                        Log.e("ChatWS", "AI 回复解析失败：${e.message}")
-                    }
-                }
-
-                // 连接异常或断开
-                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                    runOnUiThread {
-                        tvStatus.text = "AI 对话连接失败：${t.message}"
-                    }
-                }
-            })
-        } catch (e: Exception) {
-            // 捕获构建连接过程中可能出现的异常
-            tvStatus.text = "AI 对话连接异常：${e.message}"
         }
     }
 
@@ -1274,49 +1273,13 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         appendChatLog("我：$input")
         etChatInput.setText("")
 
-        // 纯文字发送时 image 字段传空字符串，用 JSONObject 拼出请求体，避免手动拼接字符串转义出错
-        val json = JSONObject().apply {
-            put("text", input)
-            put("image", "")
-        }.toString()
-        // Content-Type 设为 application/json，RequestBody 带上这个 MediaType 后 OkHttp 会自动写入请求头
-        val requestBody = json.toRequestBody("application/json".toMediaType())
-        val url = "${loadBaseUrl()}/car/ai/chat"
-        if (!checkUrl(url)) return
-
-        try {
-            val request = Request.Builder()
-                .url(url)
-                .post(requestBody)
-                .build()
-
-            // 使用异步请求，避免阻塞主线程
-            client.newCall(request).enqueue(object : Callback {
-
-                // 网络异常、连接失败等情况的回调
-                override fun onFailure(call: Call, e: IOException) {
-                    runOnUiThread {
-                        tvStatus.text = "发送给 AI 失败：${e.message}"
-                    }
-                }
-
-                // 收到后端响应的回调，这里只关心是否发送成功，AI 回复走 WebSocket
-                override fun onResponse(call: Call, response: Response) {
-                    response.use { res ->
-                        runOnUiThread {
-                            tvStatus.text = if (res.isSuccessful) {
-                                "已发送给 AI"
-                            } else {
-                                "发送给 AI 失败，状态码：${res.code}"
-                            }
-                        }
-                    }
-                }
-            })
-        } catch (e: Exception) {
-            // 捕获构建请求或发起请求过程中可能出现的异常
-            tvStatus.text = "发送给 AI 异常：${e.message}"
+        if (!ros.isConnected()) {
+            appendChatLog("系统：未连接，消息没有发出去")
+            return
         }
+        // 直连后直接往 /ai/input 发，回复通过订阅 /ai/reply 回到 onAiReply 回调
+        ros.publishAiInput(input, "")
+        tvStatus.text = "已发送给 AI"
     }
 
     /**
@@ -1326,10 +1289,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
      * 3. 后端接口已改为 POST + JSON body：{"text":"xxx","image":"base64字符串"}，AI 的回复仍由 WebSocket 推送
      */
     private fun snapAndSendToAi() {
-        // 地址非法时直接提示，既避免闪退，也省掉后面的压缩和 Base64 编码
-        val url = "${loadBaseUrl()}/car/ai/chat"
-        if (!checkUrl(url)) return
-
         // 复用现有的抓帧方法，没有画面时直接提示并返回
         val bitmap = captureCameraBitmap() ?: run {
             Toast.makeText(this, "还没有画面，无法发送", Toast.LENGTH_SHORT).show()
@@ -1347,91 +1306,42 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         appendChatLog("我：[图片] $inputText")
         etChatInput.setText("")
 
-        // 用 JSONObject 拼请求体，text 和 base64 图片都放进 JSON 字段，不再需要 URL 编码
-        val json = JSONObject().apply {
-            put("text", inputText)
-            put("image", base64Image)
-        }.toString()
-        // Content-Type 设为 application/json，RequestBody 带上这个 MediaType 后 OkHttp 会自动写入请求头
-        val requestBody = json.toRequestBody("application/json".toMediaType())
-
-        try {
-            val request = Request.Builder()
-                .url(url)
-                .post(requestBody)
-                .build()
-
-            // 使用异步请求，避免阻塞主线程
-            client.newCall(request).enqueue(object : Callback {
-
-                // 网络异常、连接失败等情况的回调
-                override fun onFailure(call: Call, e: IOException) {
-                    runOnUiThread {
-                        tvStatus.text = "拍照发AI失败：${e.message}"
-                    }
-                }
-
-                // 收到后端响应的回调，这里只关心是否发送成功，AI 回复走 WebSocket
-                override fun onResponse(call: Call, response: Response) {
-                    response.use { res ->
-                        runOnUiThread {
-                            tvStatus.text = if (res.isSuccessful) {
-                                "已发送图片给 AI"
-                            } else {
-                                "拍照发AI失败，状态码：${res.code}"
-                            }
-                        }
-                    }
-                }
-            })
-        } catch (e: Exception) {
-            // 捕获构建请求或发起请求过程中可能出现的异常
-            tvStatus.text = "拍照发AI异常：${e.message}"
+        if (!ros.isConnected()) {
+            appendChatLog("系统：未连接，图片没有发出去")
+            return
         }
-    }
-
-    /**
-     * 绑定单个机械臂关节滑动条：拖动中只同步右侧的数值显示，
-     * 松手（onStopTrackingTouch）时触发一次完整的姿态发送，把 6 个滑动条的值一起发给后端
-     * 返回 SeekBar 引用，方便外部统一持有，在发送指令时读取所有滑动条的当前进度
-     */
-    private fun bindArmSeekBar(seekBarId: Int, valueTextViewId: Int): SeekBar {
-        val seekBar = findViewById<SeekBar>(seekBarId)
-        val valueText = findViewById<TextView>(valueTextViewId)
-        // 初始化时先把当前进度显示出来，避免与布局里的默认文字不一致
-        valueText.text = seekBar.progress.toString()
-        seekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
-                valueText.text = progress.toString()
-            }
-
-            override fun onStartTrackingTouch(sb: SeekBar?) = Unit
-
-            // 松手才发送，避免拖动过程中产生大量重复请求
-            override fun onStopTrackingTouch(sb: SeekBar?) {
-                sendArmPose()
-            }
-        })
-        return seekBar
+        // 图片和文字一起发到 /ai/input，回复走 onAiReply
+        ros.publishAiInput(inputText, base64Image)
+        tvStatus.text = "已发送图片给 AI"
     }
 
     /**
      * 发送机械臂姿态指令：POST /car/arm?p1=xxx&p2=xxx&p3=xxx&p4=xxx&p5=xxx&base=xxx
-     * 不传参数时默认读取 6 个滑动条当前的进度值；回放录制动作时会显式传入保存的 6 个数字
+     * 只有明确传入手柄角度（拖拽松手、回放录制动作）时才会调用，
+     * 启动阶段没有任何代码会走到这里，避免用默认值把机械臂拽走
      */
-    private fun sendArmPose(
-        base: Int = seekBase.progress,
-        p1: Int = seekP1.progress,
-        p2: Int = seekP2.progress,
-        p3: Int = seekP3.progress,
-        p4: Int = seekP4.progress,
-        p5: Int = seekP5.progress
-    ) {
-        // 正在录制动作时，把这次机械臂姿态记下来，供后续“回放”使用
-        recordAction("arm", "$base,$p1,$p2,$p3,$p4,$p5")
+    private fun sendArmPose(angles: FloatArray) {
+        if (angles.size != Arm3DView.JOINT_COUNT) return
 
-        val url = "${loadBaseUrl()}/car/arm?p1=$p1&p2=$p2&p3=$p3&p4=$p4&p5=$p5&base=$base"
-        sendSimplePostCommand(url, "机械臂姿态")
+        // 安全闸：回读过期就一律拒绝下发。
+        // 拿几秒前的角度去驱动，机械臂会突然甩到那个位置——这是唯一可能打坏设备的路径，
+        // 所以判断放在最前面，比任何提示都优先。
+        if (ros.freshArmAngles() == null) {
+            Toast.makeText(this, "机械臂回读已过期，暂不能下发指令", Toast.LENGTH_SHORT).show()
+            tvStatus.text = "机械臂回读过期（超过 1 秒没刷新），已拦截指令"
+            return
+        }
+        if (!ros.isConnected()) {
+            tvStatus.text = "未连接，机械臂指令没有发出去"
+            return
+        }
+
+        // 正在录制动作时，把这次机械臂姿态记下来，供后续“回放”使用。
+        // 记录顺序固定为 base,p1,p2,p3,p4,p5，回放时按同样顺序还原
+        recordAction("arm", angles.joinToString(",") { it.toInt().toString() })
+
+        ros.publishArm(angles)
+        tvStatus.text = "机械臂姿态已下发"
     }
 
     /**
@@ -1527,149 +1437,55 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         joystickY = y
 
         if (x == 0 && y == 0) {
-            // 已经在停止状态就什么都不做，避免原点抖动时重复发 (0,0)
+            // 已经在停止状态就什么都不做，避免原点抖动时重复发零速
             if (!isJoystickActive) return
             isJoystickActive = false
-            joystickHandler.removeCallbacks(joystickTask)
-            sendMotion(0, 0)
+            ros.stopMotion()
             return
         }
 
-        // 心跳没在跑说明这是“刚按下/刚拖动”的第一帧，立刻发一次再开始循环
-        if (!isJoystickActive) {
-            isJoystickActive = true
-            sendMotion(x, y)
-            joystickHandler.removeCallbacks(joystickTask)
-            joystickHandler.postDelayed(joystickTask, joystickHeartbeatMs)
-        }
+        // 每次移动只更新目标速度。20Hz 的持续发布由 RosbridgeClient 内部的心跳负责，
+        // 所以手指按住不动（摇杆库不再回调）时，车依然按最后的目标速度走
+        isJoystickActive = true
+        sendMotion(x, y)
     }
 
     /**
      * 发送全向速度指令：POST /car/motion?x=xxx&y=yyy
      * x、y 均为 -100~100 的模拟量，后端按这两个分量算出底盘各轮速度
      */
-    private fun sendMotion(x: Int, y: Int) {
-        val url = "${loadBaseUrl()}/car/motion?x=$x&y=$y"
-        if (!checkUrl(url)) return
-
-        val emptyBody = "".toRequestBody(null)
-
-        try {
-            val request = Request.Builder()
-                .url(url)
-                .post(emptyBody)
-                .build()
-
-            // 心跳是 20Hz，响应只更新状态栏文字，不弹 Toast，否则会盖满屏幕
-            client.newCall(request).enqueue(object : Callback {
-
-                override fun onFailure(call: Call, e: IOException) {
-                    runOnUiThread {
-                        tvStatus.text = "速度指令($x,$y)发送失败：${e.message}"
-                    }
-                }
-
-                override fun onResponse(call: Call, response: Response) {
-                    response.use { res ->
-                        runOnUiThread {
-                            tvStatus.text = if (res.isSuccessful) {
-                                "速度($x,$y)发送成功"
-                            } else {
-                                "速度指令($x,$y)发送失败，状态码：${res.code}"
-                            }
-                        }
-                    }
-                }
-            })
-        } catch (e: Exception) {
-            tvStatus.text = "速度指令发送异常：${e.message}"
-        }
-    }
-
     /**
-     * 开启体感控制：注册加速度传感器监听
-     * 先把 lastMotionCommand 清空，保证重新开启后第一帧无论算出什么指令都会发出去
+     * 把摇杆坐标换算成底盘速度并下发。
+     *
+     * 摇杆 x、y 是 -100~100 的模拟量，换算成 /cmd_vel 的物理量：
+     * - 前后 y → linear.x，满推 0.5 m/s（驱动侧上限）
+     * - 左右 x → angular.z，满推 1.5 rad/s（驱动侧上限）
+     *
+     * 这里只更新目标速度，真正的 20Hz 持续发布由 RosbridgeClient 的心跳做。
+     * 因为底盘速度是"租约"而不是"事件"：驱动节点 0.5 秒收不到 /cmd_vel 就按零速处理，
+     * 所以必须持续发，不能按一次发一次。
      */
-    private fun startMotionControl() {
-        val sensor = accelerometer
-        if (sensor == null) {
-            // 设备没有加速度传感器，回弹开关并提示
-            Toast.makeText(this, "当前设备不支持加速度传感器", Toast.LENGTH_SHORT).show()
-            swMotionControl.isChecked = false
+    private fun sendMotion(x: Int, y: Int) {
+        if (!ros.isConnected()) {
+            tvStatus.text = "未连接：请确认树莓派 IP，且 rosbridge 在运行"
             return
         }
-        lastMotionCommand = null
-        // SENSOR_DELAY_NORMAL 约 200ms 一次，足够做倾斜判断，又不会产生过多回调
-        sensorManager.registerListener(this, sensor, SensorManager.SENSOR_DELAY_NORMAL)
-        tvStatus.text = "体感控制已开启"
-    }
-
-    /**
-     * 关闭体感控制：注销传感器监听
-     * 关闭时会补发一次 stop，避免关闭瞬间小车还保持前进/转向状态
-     */
-    private fun stopMotionControl() {
-        sensorManager.unregisterListener(this)
-        if (lastMotionCommand != null && lastMotionCommand != "stop") {
-            sendCommand("stop")
-        }
-        lastMotionCommand = null
-    }
-
-    /**
-     * 加速度传感器数据变化：根据倾斜方向算出指令
-     * 手机平放时 y 接近 0（前倾 y > 3，后倾 y < -3），左右倾斜看 x 轴；
-     * 只有指令发生变化时才发请求，避免传感器高频回调刷爆后端
-     */
-    override fun onSensorChanged(event: SensorEvent?) {
-        if (event == null || event.sensor.type != Sensor.TYPE_ACCELEROMETER) return
-
-        val x = event.values[0]
-        val y = event.values[1]
-
-        val command = when {
-            y > 3.0f -> "forward"
-            y < -3.0f -> "backward"
-            x < -3.0f -> "left"
-            x > 3.0f -> "right"
-            else -> "stop"
-        }
-
-        // 与上一次发送的指令相同时直接返回，这就是防抖的核心
-        if (command == lastMotionCommand) return
-        lastMotionCommand = command
-        sendCommand(command)
-    }
-
-    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {
-        // 加速度传感器精度变化不需要处理
-    }
-
-    override fun onPause() {
-        super.onPause()
-        // 退到后台时注销传感器，防止后台持续回调耗电
-        sensorManager.unregisterListener(this)
-    }
-
-    /**
-     * 回到前台时如果开关还处于打开状态（比如刚从后台切回、或横竖屏旋转重建了 Activity），
-     * 重新注册监听，否则会出现“开关是开的但体感不生效”的情况
-     */
-    override fun onResume() {
-        super.onResume()
-        val sensor = accelerometer
-        if (sensor != null && swMotionControl.isChecked) {
-            sensorManager.registerListener(this, sensor, SensorManager.SENSOR_DELAY_NORMAL)
-        }
+        val vx = y / 100.0 * RosbridgeClient.MAX_VX
+        val wz = x / 100.0 * RosbridgeClient.MAX_WZ
+        ros.setVelocity(vx, wz)
+        tvStatus.text = String.format(Locale.US, "速度 %.2f m/s，转向 %.2f rad/s", vx, wz)
     }
 
     override fun onDestroy() {
+        // 先停车再交给系统回收：ros.disconnect() 内部会依次做
+        // 停心跳 → 连发 3 帧零速 → 等发送线程跑完 → 关 WebSocket。
+        // 顺序放在 super.onDestroy() 之前，保证清理一定被执行。
+        isJoystickActive = false
+        if (::ros.isInitialized) ros.disconnect()
+
         super.onDestroy()
-        // 页面销毁时再次注销，双保险（onPause 后一般不会再收到回调，但 keep 防御性代码）
-        sensorManager.unregisterListener(this)
-        // 页面销毁时关闭 WebSocket，避免内存泄漏和无效连接
+        // 页面销毁时关闭摄像头 WebSocket，避免内存泄漏和无效连接
         cameraWebSocket?.close(1000, "页面关闭")
-        chatWebSocket?.close(1000, "页面关闭")
 
         // 页面被销毁时若还在"录像"，停掉定时抓帧并释放帧序列，
         // 否则 Handler 会一直持有 Activity 引用导致内存泄漏
@@ -1694,15 +1510,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             playbackHandler.removeCallbacksAndMessages(null)
         }
 
-        // 页面销毁时若摇杆还在按着，停掉心跳并补发一次 (0,0)，
-        // 否则 Handler 会继续发速度指令、也会持有 Activity 引用，小车还会保持原来的速度跑
-        if (isJoystickActive) {
-            isJoystickActive = false
-            joystickHandler.removeCallbacks(joystickTask)
-            sendMotion(0, 0)
-        }
-        joystickHandler.removeCallbacksAndMessages(null)
-
         // 页面销毁时若还在录制动作，这里只需置位标志，无需额外清理：
         // recordAction() 是同步调用（不走 Handler 排队），新实例的 isActionRecording 字段默认就是 false，
         // 旋转后不会继续往 recordedActions 里追加动作，相当于"旋转时自动停止录制"
@@ -1710,72 +1517,77 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     }
 
     /**
+     * 切到后台时立刻停车。
+     *
+     * 按住摇杆时按 Home 键，Activity 只会走 onPause/onStop，不会走 onDestroy，
+     * 只靠 onDestroy 兜不住——车会一直按最后的目标速度走，直到驱动侧 0.5 秒看门狗生效。
+     * 这里主动停，是为了让正常路径快于看门狗，而不是依赖它。
+     */
+    override fun onPause() {
+        super.onPause()
+        isJoystickActive = false
+        if (::ros.isInitialized) ros.stopMotion()
+    }
+
+    /**
      * 向后端发送控制指令
      * action 取值：forward / backward / stop / left / right
+     */
+    /**
+     * 发一条"有方向的"底盘指令（只用于动作回放，界面上没有方向按钮，方向控制由摇杆负责）。
+     * action 取值：forward / backward / stop / left / right
+     *
+     * 直连后速度必须持续发才有效，所以这里走"脉冲"语义：
+     * 设目标速度 → 800ms 后自动停车。连续两条方向指令会重置计时器，
+     * 效果等同于"最后这条指令驱动 0.8 秒"。
      */
     private fun sendCommand(action: String) {
         // 正在录制动作时，把这次小车控制记下来，供后续“回放”使用
         recordAction("command", action)
 
-        val url = "${loadBaseUrl()}/car/command?action=$action"
-        if (!checkUrl(url)) return
-
-        try {
-            val request = Request.Builder()
-                .url(url)
-                .get()
-                .build()
-
-            // 使用异步请求，避免阻塞主线程
-            client.newCall(request).enqueue(object : Callback {
-
-                // 网络异常、连接失败等情况的回调
-                override fun onFailure(call: Call, e: IOException) {
-                    runOnUiThread {
-                        val msg = "指令[$action]发送失败：${e.message}"
-                        tvStatus.text = msg
-                        Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
-                    }
-                }
-
-                // 收到后端响应的回调
-                override fun onResponse(call: Call, response: Response) {
-                    response.use { res ->
-                        val body = res.body?.string() ?: ""
-                        runOnUiThread {
-                            tvStatus.text = if (res.isSuccessful) {
-                                "指令[$action]发送成功：$body"
-                            } else {
-                                "指令[$action]发送失败，状态码：${res.code}"
-                            }
-                        }
-                    }
-                }
-            })
-        } catch (e: Exception) {
-            // 捕获构建请求或发起请求过程中可能出现的异常
-            val msg = "发送指令异常：${e.message}"
-            tvStatus.text = msg
-            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+        if (!ros.isConnected()) {
+            tvStatus.text = "未连接，指令[$action]没有发出去"
+            return
         }
+
+        pulseHandler.removeCallbacks(pulseStop)
+        when (action) {
+            "forward" -> ros.setVelocity(0.3, 0.0)
+            "backward" -> ros.setVelocity(-0.3, 0.0)
+            // ROS 约定 angular.z 为正 = 逆时针 = 左转
+            "left" -> ros.setVelocity(0.0, 0.8)
+            "right" -> ros.setVelocity(0.0, -0.8)
+            "stop" -> {
+                ros.stopMotion()
+                tvStatus.text = "已停车"
+                return
+            }
+            else -> {
+                tvStatus.text = "未知指令[$action]"
+                return
+            }
+        }
+        tvStatus.text = "指令[$action]已下发"
+        pulseHandler.postDelayed(pulseStop, pulseDurationMs)
     }
 
     /**
      * 发送机械臂归位指令：POST /car/arm/reset
      * 无参数，请求体为空，让机械臂回到预设初始姿态
      */
+    /**
+     * 机械臂归位：调用树莓派的 /arm/rehome 服务。
+     * 固件走的是与上电同一套流程，全程 5~15 秒且机械臂会大幅移动，所以要给"归位中"的提示。
+     * 归位结束后姿态由 /arm/feedback 自动回读刷新，不需要再轮询。
+     */
     private fun sendArmReset() {
-        sendSimplePostCommand("${loadBaseUrl()}/car/arm/reset", "机械臂归位")
-        // 归位请求发出后，界面上的 6 个滑动条也要同步回到默认值 90，
-        // 否则后端已经归位但 App 上滑动条和数字还停留在旧的位置，容易让人误以为没生效。
-        // 设置 progress 会触发 bindArmSeekBar 里注册的 onProgressChanged 监听，
-        // 对应的数字 TextView 也会跟着自动刷新为 "90"，不需要再手动赋值 text。
-        seekBase.progress = 90
-        seekP1.progress = 90
-        seekP2.progress = 90
-        seekP3.progress = 90
-        seekP4.progress = 90
-        seekP5.progress = 90
+        if (!ros.isConnected()) {
+            Toast.makeText(this, "未连接，归位指令没有发出去", Toast.LENGTH_SHORT).show()
+            return
+        }
+        ros.rehome()
+        tvStatus.text = "机械臂归位中，请等待 5~15 秒"
+        Toast.makeText(this, "机械臂正在归位，期间会大幅移动，请勿靠近", Toast.LENGTH_LONG).show()
     }
 
     /**
@@ -1786,7 +1598,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         // 正在录制动作时，把这次 LED 颜色记下来，供后续“回放”使用
         recordAction("led", color)
 
-        sendSimplePostCommand("${loadBaseUrl()}/car/led?color=$color", "LED颜色[$color]")
+        // 真机上目前没有 /led/cmd 的驱动节点（固件有 WS2811 灯带，但仓库里没写 ROS 驱动）。
+        // 按约定话题发出去，等硬件侧补齐节点就能生效；在此之前点击不会有可见效果。
+        ros.publishRaw("/led/cmd", "std_msgs/msg/String", """{"data":"$color"}""")
+        tvStatus.text = "LED[$color]已下发（真机待节点支持）"
     }
 
     /**
@@ -1794,21 +1609,21 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
      * mode 取值：steady（常亮） / flow（流水灯） / blink（闪烁）
      */
     private fun sendLedMode(mode: String) {
-        sendSimplePostCommand("${loadBaseUrl()}/car/led/mode?mode=$mode", "LED模式[$mode]")
+        ros.publishRaw("/led/mode", "std_msgs/msg/String", """{"data":"$mode"}""")
+        tvStatus.text = "LED模式[$mode]已下发（真机待节点支持）"
     }
 
     /**
-     * 切换喇叭的 响/停 状态，并发送对应指令：POST /car/buzzer?action=on|off
+     * 切换喇叭的 响/停 状态。
+     * 真机同样还没有 /buzzer/cmd 节点，先按约定话题发出去。
      */
     private fun toggleBuzzer() {
         val action = if (isBuzzerOn) "off" else "on"
-        sendSimplePostCommand("${loadBaseUrl()}/car/buzzer?action=$action", "喇叭[$action]") { success ->
-            // 仅在请求成功时才切换状态和按钮文字，避免界面与实际状态不一致
-            if (success) {
-                isBuzzerOn = !isBuzzerOn
-                btnBuzzer.text = if (isBuzzerOn) "喇叭：停" else "喇叭：响"
-            }
-        }
+        ros.publishRaw("/buzzer/cmd", "std_msgs/msg/String", """{"data":"$action"}""")
+        // 发送是本地即时返回的，不存在等待响应，所以直接切状态
+        isBuzzerOn = !isBuzzerOn
+        btnBuzzer.text = if (isBuzzerOn) "喇叭：停" else "喇叭：响"
+        tvStatus.text = "喇叭[$action]已下发（真机待节点支持）"
     }
 
     /**
@@ -1816,57 +1631,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
      * enabled 为 true 表示开启 YOLO/OpenCV 处理，false 表示关闭恢复原始画面
      */
     private fun sendImageProcessSwitch(enabled: Boolean) {
+        // 真机上 K230 的推理是常开的，没有 /image/process 开关节点，先按约定话题发出去
+        ros.publishRaw("/image/process", "std_msgs/msg/Bool", """{"data":$enabled}""")
         val description = if (enabled) "图像处理开启" else "图像处理关闭"
-        sendSimplePostCommand("${loadBaseUrl()}/car/image/process?enabled=$enabled", description)
-    }
-
-    /**
-     * 通用 POST 指令发送方法，用于 LED、喇叭等参数拼在 URL 上、请求体为空的接口
-     * url 请求地址，description 用于在 tvStatus 上显示的指令描述，onResult 请求结束后的回调（是否成功）
-     */
-    private fun sendSimplePostCommand(url: String, description: String, onResult: ((Boolean) -> Unit)? = null) {
-        if (!checkUrl(url)) {
-            onResult?.invoke(false)
-            return
-        }
-
-        val emptyBody = "".toRequestBody(null)
-
-        try {
-            val request = Request.Builder()
-                .url(url)
-                .post(emptyBody)
-                .build()
-
-            // 使用异步请求，避免阻塞主线程
-            client.newCall(request).enqueue(object : Callback {
-
-                // 网络异常、连接失败等情况的回调
-                override fun onFailure(call: Call, e: IOException) {
-                    runOnUiThread {
-                        tvStatus.text = "$description 发送失败：${e.message}"
-                        onResult?.invoke(false)
-                    }
-                }
-
-                // 收到后端响应的回调
-                override fun onResponse(call: Call, response: Response) {
-                    response.use { res ->
-                        runOnUiThread {
-                            tvStatus.text = if (res.isSuccessful) {
-                                "$description 发送成功"
-                            } else {
-                                "$description 发送失败，状态码：${res.code}"
-                            }
-                            onResult?.invoke(res.isSuccessful)
-                        }
-                    }
-                }
-            })
-        } catch (e: Exception) {
-            // 捕获构建请求或发起请求过程中可能出现的异常
-            tvStatus.text = "$description 发送异常：${e.message}"
-            onResult?.invoke(false)
-        }
+        tvStatus.text = "$description 已下发（真机待节点支持）"
     }
 }

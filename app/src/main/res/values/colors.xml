@@ -13,4 +13,9 @@
     <color name="text_secondary">#8B949E</color>
     <!-- 用于青色/橙色按钮上的深色文字，保证高对比度 -->
     <color name="text_on_accent">#0D1117</color>
+
+    <!-- 电池电压显示：正常用主题青色，偏低转橙，警戒转红。
+         阈值按 3S 锂电（11.1V 标称 / 12.6V 满电）标定 -->
+    <color name="battery_warn">#FFA726</color>
+    <color name="battery_danger">#F85149</color>
 </resources>
