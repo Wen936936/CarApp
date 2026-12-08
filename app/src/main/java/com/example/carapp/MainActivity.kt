@@ -2,12 +2,9 @@ package com.example.carapp
 
 import android.content.ContentValues
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.Matrix
 import android.graphics.Paint
-import android.graphics.drawable.BitmapDrawable
 import android.os.Bundle
 import android.os.Build
 import android.os.Environment
@@ -18,10 +15,12 @@ import android.util.Base64
 import android.util.Log
 import android.text.method.ScrollingMovementMethod
 import android.view.MotionEvent
+import android.view.TextureView
 import android.view.View
 import android.widget.Button
 import android.widget.EditText
 import android.widget.ImageView
+import android.widget.LinearLayout
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
@@ -39,8 +38,6 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
-import okhttp3.WebSocket
-import okhttp3.WebSocketListener
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -74,17 +71,34 @@ private const val BATTERY_LOW_V = 11.1
 /** 电压 UI 刷新间隔，避免话题高频推送时反复重绘 */
 private const val BATTERY_UI_MIN_GAP_MS = 200L
 
+/**
+ * 设置对话框里的 IP 校验：四段 1~3 位数字。
+ * 只用于校验"纯 IP"输入；用户填完整 rtsp:// 地址时不做这个校验（地址里可能有路径和鉴权）
+ */
+private val IP_PATTERN = Regex("""^\d{1,3}(\.\d{1,3}){3}$""")
+
 class MainActivity : AppCompatActivity() {
 
     // OkHttp 客户端，全局复用一个实例，避免重复创建连接池
+    // 视频已经改走 RTSP，这里现在只给地图接口用
     private val client = OkHttpClient()
-
-    // 摄像头 WebSocket 连接实例，便于在页面销毁时关闭
-    private var cameraWebSocket: WebSocket? = null
 
     private lateinit var tvStatus: TextView
     private lateinit var tvBattery: TextView
-    private lateinit var ivCamera: ImageView
+
+    // ============ 视频链路（直连 K230 的 RTSP，和控制链路完全分开）============
+
+    // ExoPlayer 渲染目标：画面直接进纹理，不再走 Base64 → Bitmap → ImageView
+    private lateinit var videoView: TextureView
+
+    // 视频链路状态文字（连接中/重连中/已停止），和 tvStatus 分开显示互不覆盖
+    private lateinit var tvVideoState: TextView
+
+    // 播放器封装，负责建连、断线退避重连、抓帧
+    private lateinit var cameraPlayer: CameraPlayer
+
+    // 缩放/平移控制器，维护 TextureView 的变换矩阵
+    private lateinit var videoZoom: VideoZoomController
 
     // 电池电压 UI 的上次刷新时刻，用来限制刷新频率
     private var lastBatteryUiAt = 0L
@@ -182,11 +196,8 @@ class MainActivity : AppCompatActivity() {
     // 拍照、录像按钮，录像按钮的文字需要在运行时切换，所以存成成员变量
     private lateinit var btnRecord: Button
 
-    // 画面缩放矩阵，每次缩放都重新算一遍再赋给 ivCamera
-    private val cameraMatrix = Matrix()
-
-    // 当前缩放倍数，限制在 0.5 ~ 3.0 之间，对应布局里各控件的显示尺寸
-    private var cameraScale = 1.0f
+    // 缩放倍数和变换矩阵已经全部搬进 VideoZoomController，
+    // 这里保留字段只会出现"两处各记一份、对不上"的问题，所以不再保留。
 
     // 模拟录像：用主线程 Handler 每 500ms 抓一帧，帧序列存在内存 List 里
     private val recordHandler = Handler(Looper.getMainLooper())
@@ -266,6 +277,22 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
+     * K230 视频流地址：rtsp://<IP>:8554/k230
+     *
+     * 优先读单独存的 rtsp_url（用户可能填了完整的 rtsp://… 地址，原样使用）；
+     * 没存过就用树莓派 IP 推一个默认值——K230 通常和树莓派在同一网段，
+     * 大部分现场直接能出画面，不用先跑去设置里再填一遍。
+     *
+     * 注意端口是 8554（RTSP 服务），不是后端那个 8080。
+     */
+    private fun loadRtspUrl(): String {
+        val prefs = getSharedPreferences("car_app_prefs", MODE_PRIVATE)
+        val saved = prefs.getString("rtsp_url", null)
+        if (!saved.isNullOrBlank()) return saved.trim()
+        return "rtsp://${currentHost()}:8554/k230"
+    }
+
+    /**
      * 解析地址，解析失败时只弹 Toast 提示，不再让 OkHttp 抛 IllegalArgumentException 闪退
      * 返回 true 表示可以继续发请求
      */
@@ -284,19 +311,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * 把当前后端地址换算成 WebSocket 地址：http -> ws，https -> wss，再拼上传入的路径
-     */
-    private fun loadWsUrl(path: String): String {
-        val base = loadBaseUrl()
-        val wsBase = if (base.startsWith("https://", ignoreCase = true)) {
-            "wss://" + base.substring(8)
-        } else {
-            "ws://" + base.substring(7)
-        }
-        return "$wsBase$path"
-    }
-
-    /**
      * 弹出设置对话框，让用户输入后端地址（如 http://192.168.0.105:8080）并保存到 SharedPreferences
      * 因为 WebSocket 连接和各处请求地址都是运行时读取，保存后仍提示需要重启 App，避免已建立的连接行为不一致
      */
@@ -305,45 +319,88 @@ class MainActivity : AppCompatActivity() {
         loadBaseUrl().toHttpUrlOrNull()?.host ?: "192.168.43.50"
 
     /**
-     * 设置对话框：只让用户填树莓派的 IP，端口由程序按用途补全。
+     * 设置对话框：两个输入框，分别对应两条完全独立的链路。
      *
-     * 直连之后用到的地址有两个端口，但都是同一台机器：
-     * - 控制（rosbridge）：9090
-     * - 视频/地图等旧接口：8080
-     * 让用户填两个地址既容易填错，也容易只改了一处，所以这里统一成"填 IP"。
+     * 1) 树莓派 IP —— 控制链路（rosbridge 9090）+ 地图接口（8080），都是同一台机器，
+     *    所以仍然只让用户填 IP，端口由程序补全；
+     * 2) K230 视频地址 —— 视频链路（RTSP 8554），和树莓派是两台设备，必须单独填。
+     *    允许填纯 IP（自动拼 rtsp://IP:8554/k230），也可以填完整的 rtsp:// 地址原样使用。
      */
     private fun showSettingsDialog() {
-        val editText = EditText(this)
-        editText.setText(currentHost())
-        editText.hint = "例如 192.168.43.50"
-        // 强制白底黑字：弹窗底色随系统日/夜模式变化，只固定文字颜色会在深色弹窗上变成黑底黑字，
-        // 所以连背景一起固定成白底，保证任何主题下输入内容都清晰可见
-        editText.setTextColor(Color.BLACK)
-        editText.setHintTextColor(Color.parseColor("#888888"))
-        editText.background = ContextCompat.getDrawable(this, R.drawable.bg_edittext_dialog)
-        // 给输入框加一点内边距，避免紧贴对话框边缘
-        val padding = (16 * resources.displayMetrics.density).toInt()
-        editText.setPadding(padding, padding, padding, padding)
+        val density = resources.displayMetrics.density
+        val gap = (12 * density).toInt()
+
+        // 树莓派 IP：回填当前主机名
+        val ipInput = makeDialogInput(currentHost(), "例如 192.168.43.50")
+        // 视频地址：回填当前生效值（可能是用户存的完整地址，也可能是按 IP 拼出来的默认值）
+        val rtspInput = makeDialogInput(
+            loadRtspUrl(),
+            "例如 192.168.43.50，或 rtsp://192.168.1.8:8554/k230"
+        )
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(makeDialogLabel("树莓派 IP（控制与地图）"))
+            addView(ipInput)
+            // 两组输入之间留一点空隙，避免两个白框粘在一起分不清
+            addView(View(this@MainActivity).apply {
+                layoutParams = LinearLayout.LayoutParams(1, gap)
+            })
+            addView(makeDialogLabel("K230 视频地址（IP 或完整 rtsp:// 地址）"))
+            addView(rtspInput)
+        }
 
         AlertDialog.Builder(this)
-            .setTitle("设置树莓派 IP")
-            .setView(editText)
+            .setTitle("设置")
+            .setView(container)
             .setPositiveButton("保存并重连") { _, _ ->
                 // 容错：允许用户粘进 http:// 前缀、端口或路径，这里只取主机名
-                val host = editText.text.toString().trim()
-                    .removePrefix("http://").removePrefix("https://")
-                    .removePrefix("ws://").removePrefix("wss://")
-                    .substringBefore("/").substringBefore(":")
+                val host = extractHost(ipInput.text.toString())
 
-                if (!Regex("""^\d{1,3}(\.\d{1,3}){3}$""").matches(host)) {
-                    Toast.makeText(this, "IP 格式不对，应该像 192.168.43.50", Toast.LENGTH_LONG).show()
+                if (!IP_PATTERN.matches(host)) {
+                    Toast.makeText(this, "树莓派 IP 格式不对，应该像 192.168.43.50", Toast.LENGTH_LONG).show()
                     return@setPositiveButton
                 }
+
+                // 视频地址三种填法都要支持：
+                // 1) 纯 IP —— 按 K230 的默认服务拼成 rtsp://IP:8554/k230
+                // 2) rtsp:// 完整地址 —— 原样保存（可能带自定义端口、路径、甚至鉴权信息）
+                // 3) http:// 或 https:// 地址 —— 原样保存，给本机验证播放/缩放/抓帧
+                //    和现场 RTSP 打不开时的录播应急演示用
+                // IP 正则只对第 1 种生效；URL 形式只判非空，不做 IP 格式校验
+                val rtspRaw = rtspInput.text.toString().trim()
+                val isFullUrl = rtspRaw.startsWith("rtsp://", ignoreCase = true) ||
+                    rtspRaw.startsWith("http://", ignoreCase = true) ||
+                    rtspRaw.startsWith("https://", ignoreCase = true)
+
+                if (rtspRaw.isEmpty()) {
+                    Toast.makeText(this, "视频地址不能为空", Toast.LENGTH_LONG).show()
+                    return@setPositiveButton
+                }
+
+                val rtspUrl = if (isFullUrl) {
+                    rtspRaw
+                } else {
+                    val k230Host = extractHost(rtspRaw)
+                    if (!IP_PATTERN.matches(k230Host)) {
+                        Toast.makeText(
+                            this,
+                            "视频地址填 IP，或 rtsp:// / http:// 开头的完整地址",
+                            Toast.LENGTH_LONG
+                        ).show()
+                        return@setPositiveButton
+                    }
+                    "rtsp://$k230Host:8554/k230"
+                }
+
+                // 先记下旧地址，保存之后 loadRtspUrl() 读到的就是新值，没法再比较
+                val oldRtspUrl = loadRtspUrl()
 
                 getSharedPreferences("car_app_prefs", MODE_PRIVATE)
                     .edit()
                     .putString("base_url", "http://$host:8080")
                     .putString("ros_url", "ws://$host:9090")
+                    .putString("rtsp_url", rtspUrl)
                     .apply()
 
                 // 立即用新地址重连，不要求用户手动杀掉 App
@@ -351,10 +408,65 @@ class MainActivity : AppCompatActivity() {
                     ros.stopMotion()
                     ros.connect("ws://$host:9090")
                 }
+                // 视频地址真的变了才重连，没变就保持当前流不动，避免按钮点一下画面闪一下
+                if (::cameraPlayer.isInitialized && rtspUrl != oldRtspUrl) {
+                    cameraPlayer.start(rtspUrl)
+                }
                 Toast.makeText(this, "已保存，正在连接 $host", Toast.LENGTH_SHORT).show()
             }
             .setNegativeButton("取消", null)
             .show()
+    }
+
+    /**
+     * 从用户输入里取出主机名：
+     * 去掉 http://、ws://、rtsp:// 之类的前缀，再去掉路径和端口。
+     * 只取主机名，端口统一由程序按用途补全，避免用户把 9090 填进视频地址
+     */
+    private fun extractHost(raw: String): String {
+        return raw.trim()
+            .removePrefix("rtsp://").removePrefix("RTSP://")
+            .removePrefix("http://").removePrefix("https://")
+            .removePrefix("ws://").removePrefix("wss://")
+            .substringBefore("/").substringBefore(":")
+    }
+
+    /**
+     * 设置对话框里的输入框。
+     * 强制白底黑字：弹窗底色随系统日/夜模式变化，只固定文字颜色会在深色弹窗上变成黑底黑字，
+     * 所以连背景一起固定成白底，保证任何主题下输入内容都清晰可见
+     */
+    private fun makeDialogInput(value: String, hintText: String): EditText {
+        return EditText(this).apply {
+            setText(value)
+            hint = hintText
+            setTextColor(Color.BLACK)
+            setHintTextColor(Color.parseColor("#888888"))
+            background = ContextCompat.getDrawable(this@MainActivity, R.drawable.bg_edittext_dialog)
+            // 给输入框加一点内边距，避免紧贴对话框边缘
+            val padding = (16 * resources.displayMetrics.density).toInt()
+            setPadding(padding, padding, padding, padding)
+        }
+    }
+
+    /**
+     * 设置对话框里每个输入框上方的小标题。
+     * 用深色底 + 白字：弹窗底色本身随系统主题变，这样在浅色和深色弹窗上都读得清
+     */
+    private fun makeDialogLabel(text: String): TextView {
+        val density = resources.displayMetrics.density
+        return TextView(this).apply {
+            this.text = text
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            setBackgroundColor(Color.parseColor("#DD1F1F1F"))
+            setPadding(
+                (8 * density).toInt(),
+                (4 * density).toInt(),
+                (8 * density).toInt(),
+                (4 * density).toInt()
+            )
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -395,7 +507,42 @@ class MainActivity : AppCompatActivity() {
 
         tvStatus = findViewById(R.id.tvStatus)
         tvBattery = findViewById(R.id.tvBattery)
-        ivCamera = findViewById(R.id.ivCamera)
+
+        // ============ 视频链路初始化 ============
+        // 视频改走 RTSP 独立链路后，这里只做三件事：绑定控件、建缩放控制器、建播放器。
+        // 真正的建连放在 onStart() 里，这样切后台再回来会自动恢复，不用手动重连。
+        videoView = findViewById(R.id.videoView)
+        tvVideoState = findViewById(R.id.tvVideoState)
+
+        // 缩放控制器：捏合缩放、双击归位、单指拖动都在它内部处理，
+        // 这里只把手势事件转发进去（TextureView 自己不处理手势）
+        videoZoom = VideoZoomController(videoView)
+        videoView.setOnTouchListener { _, event -> videoZoom.onTouchEvent(event) }
+
+        cameraPlayer = CameraPlayer(this, videoView, object : CameraPlayer.Listener {
+
+            /**
+             * 视频状态变化：只在非"正在播放"时显示文字。
+             * 播放正常时把提示藏起来，避免遮挡画面
+             */
+            override fun onState(state: CameraPlayer.State, detail: String) {
+                when (state) {
+                    CameraPlayer.State.CONNECTING -> showVideoState("视频连接中…")
+                    CameraPlayer.State.PLAYING -> tvVideoState.visibility = View.GONE
+                    // detail 是倒计时秒数，由 CameraPlayer 算好，这里只拼文案
+                    CameraPlayer.State.RETRYING -> showVideoState("视频断开，${detail} 秒后重试")
+                    CameraPlayer.State.FAILED -> showVideoState("视频已停止")
+                }
+            }
+
+            /**
+             * 拿到原始视频尺寸后立刻告诉缩放控制器。
+             * 没有它就算不出"铺满容器"的倍数，画面会停在默认大小（这种情况会露黑边）
+             */
+            override fun onVideoSize(width: Int, height: Int) {
+                videoZoom.setVideoSize(width, height)
+            }
+        })
 
         // ============ 建立直连 ============
         // 取代原来的 SpringBoot 后端：所有控制指令直接发到树莓派的 rosbridge。
@@ -499,8 +646,8 @@ class MainActivity : AppCompatActivity() {
         btnPlayRecord = findViewById(R.id.btnPlayRecord)
         btnPlayRecord.setOnClickListener { playActionRecord() }
 
-        // 页面创建时连接摄像头 WebSocket，开始接收图像推送
-        connectCameraWebSocket()
+        // 摄像头已改为 RTSP 直连，建连在 onStart() 里做（见 onStart），
+        // 这样切后台再回来会自动恢复，不会出现"进过后台就再也没有画面"的问题
 
         // AI 回复不再走独立 WebSocket：直连后由 RosbridgeClient 订阅 /ai/reply，
         // 通过 onAiReply 回调追加到聊天记录
@@ -708,62 +855,34 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * 缩放摄像头画面：在当前倍数上乘以 factor，并限制在 0.5 ~ 3.0 之间
+     * 缩放视频画面：按 factor 乘一次当前倍数，范围由 VideoZoomController 限制在 1.0~4.0。
+     *
+     * 放大/缩小按钮和双指捏合走的是同一套逻辑，所以两种操作可以叠加，
+     * 不会出现"按钮改一个倍数、捏合改另一个倍数"的错乱。
+     * 锚点取画面中心：按钮缩放没有触点，从中间放大最符合直觉。
      */
     private fun zoomCamera(factor: Float) {
-        cameraScale = (cameraScale * factor).coerceIn(0.5f, 3.0f)
-        applyCameraMatrix()
+        videoZoom.zoomBy(videoView.width / 2f, videoView.height / 2f, factor)
     }
 
     /**
-     * 按当前 cameraScale 重新计算 ivCamera 的显示矩阵
-     *
-     * 布局里 ivCamera 的 scaleType 是 matrix，这时 ImageView 只会照搬 imageMatrix，
-     * 所以“等比铺满（centerCrop）”这件事需要我们自己算：
-     * 1. base 是铺满容器所需的最小倍数，取宽高两个方向中较大的那个，保证不留黑边；
-     * 2. 再乘上用户的缩放倍数 cameraScale；
-     * 3. 最后把缩放后的图片居中，平移量为 (容器尺寸 - 图片尺寸) / 2。
-     *
-     * 注意：矩阵只影响“显示”，不改变 drawable 里的原始 Bitmap，
-     * 因此 WebSocket 每帧 setImageBitmap 之后重新调一次本方法即可，两者互不干扰。
+     * 把视频区右下角的状态文字显示出来。
+     * 播放正常时这个控件是隐藏的，只有异常状态才需要占用画面
      */
-    private fun applyCameraMatrix() {
-        val drawable = ivCamera.drawable as? BitmapDrawable ?: return
-        val bitmap = drawable.bitmap ?: return
-        val viewWidth = ivCamera.width
-        val viewHeight = ivCamera.height
-        // 控件还没测量完成，或位图尺寸异常时直接跳过，避免除零和算出 NaN
-        if (viewWidth <= 0 || viewHeight <= 0 ||
-            bitmap.width <= 0 || bitmap.height <= 0
-        ) {
-            return
-        }
-
-        // 等比铺满容器的基础倍数：取宽高方向所需倍数的较大值
-        val baseScale = maxOf(
-            viewWidth.toFloat() / bitmap.width,
-            viewHeight.toFloat() / bitmap.height
-        )
-        val totalScale = baseScale * cameraScale
-
-        cameraMatrix.reset()
-        cameraMatrix.setScale(totalScale, totalScale)
-        // 缩放后居中显示
-        cameraMatrix.postTranslate(
-            (viewWidth - bitmap.width * totalScale) / 2f,
-            (viewHeight - bitmap.height * totalScale) / 2f
-        )
-        ivCamera.imageMatrix = cameraMatrix
+    private fun showVideoState(text: String) {
+        tvVideoState.text = text
+        tvVideoState.visibility = View.VISIBLE
     }
 
     /**
-     * 取出 ivCamera 当前显示的 Bitmap
-     * 画面是从 WebSocket 收到的帧，ImageView 里存的就是原始位图，直接取出来用即可
-     * 没有画面（还没收到第一帧）时返回 null
+     * 取出视频当前画面。
+     *
+     * 函数名和签名保持不变：录像定时抓帧（recordTask）、存相册、拍照发 AI 三处都在调用它，
+     * 换成 TextureView 之后内部实现变了，调用方完全不用改。
+     * 还没有画面（播放器未就绪 / 已停止）时返回 null，三个调用点都自带 null 处理。
      */
     private fun captureCameraBitmap(): Bitmap? {
-        val drawable = ivCamera.drawable as? BitmapDrawable ?: return null
-        return drawable.bitmap
+        return cameraPlayer.captureFrame()
     }
 
     /**
@@ -1345,61 +1464,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * 连接后端摄像头 WebSocket，接收图像推送并显示
-     */
-    private fun connectCameraWebSocket() {
-        val wsUrl = loadWsUrl("/ws/camera")
-        if (!checkUrl(wsUrl)) return
-
-        try {
-            val request = Request.Builder()
-                .url(wsUrl)
-                .build()
-
-            cameraWebSocket = client.newWebSocket(request, object : WebSocketListener() {
-
-                // 连接建立成功
-                override fun onOpen(webSocket: WebSocket, response: Response) {
-                    runOnUiThread {
-                        Toast.makeText(this@MainActivity, "摄像头已连接", Toast.LENGTH_SHORT).show()
-                    }
-                }
-
-                // 收到文本消息，解析 JSON 中的 image 字段并解码显示
-                override fun onMessage(webSocket: WebSocket, text: String) {
-                    try {
-                        val json = JSONObject(text)
-                        val base64Image = json.getString("image")
-                        val imageBytes = Base64.decode(base64Image, Base64.DEFAULT)
-                        val bitmap = BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size)
-                        if (bitmap != null) {
-                            runOnUiThread {
-                                ivCamera.setImageBitmap(bitmap)
-                                // 新位图会顶掉旧的显示矩阵，这里按当前缩放倍数重算一次，
-                                // 保证用户放大后画面不会因为新帧到来而跳回原始大小
-                                applyCameraMatrix()
-                            }
-                        }
-                    } catch (e: Exception) {
-                        // 解析或解码失败时记录日志，避免单帧异常导致连接中断
-                        Log.e("CameraWS", "图像帧解析失败：${e.message}")
-                    }
-                }
-
-                // 连接异常或断开
-                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                    runOnUiThread {
-                        tvStatus.text = "摄像头连接失败：${t.message}"
-                    }
-                }
-            })
-        } catch (e: Exception) {
-            // 捕获构建连接过程中可能出现的异常
-            tvStatus.text = "摄像头连接异常：${e.message}"
-        }
-    }
-
-    /**
      * 绑定左侧悬浮摇杆，做全向模拟量控制
      *
      * 摇杆库回调（onMove）给出的是角度和力度：
@@ -1476,6 +1540,32 @@ class MainActivity : AppCompatActivity() {
         tvStatus.text = String.format(Locale.US, "速度 %.2f m/s，转向 %.2f rad/s", vx, wz)
     }
 
+    /**
+     * 页面可见时开始拉流。
+     *
+     * 放在 onStart 而不是 onCreate：切后台再回来会重新走一次 onStart，
+     * 播放器能自己恢复，不用用户手动重连。地址变了（设置里改过）也会在这里生效。
+     */
+    override fun onStart() {
+        super.onStart()
+        if (::cameraPlayer.isInitialized) {
+            cameraPlayer.start(loadRtspUrl())
+        }
+    }
+
+    /**
+     * 页面不可见时停播。
+     *
+     * 只停播不释放：后台没有画面可看，继续解码纯属浪费电和带宽；
+     * 但释放了下次回来又要重新握手 RTSP，卡顿更明显。
+     */
+    override fun onStop() {
+        super.onStop()
+        if (::cameraPlayer.isInitialized) {
+            cameraPlayer.stop()
+        }
+    }
+
     override fun onDestroy() {
         // 先停车再交给系统回收：ros.disconnect() 内部会依次做
         // 停心跳 → 连发 3 帧零速 → 等发送线程跑完 → 关 WebSocket。
@@ -1484,8 +1574,8 @@ class MainActivity : AppCompatActivity() {
         if (::ros.isInitialized) ros.disconnect()
 
         super.onDestroy()
-        // 页面销毁时关闭摄像头 WebSocket，避免内存泄漏和无效连接
-        cameraWebSocket?.close(1000, "页面关闭")
+        // 页面销毁时彻底释放播放器（含解码器、渲染纹理引用），避免内存泄漏
+        if (::cameraPlayer.isInitialized) cameraPlayer.release()
 
         // 页面被销毁时若还在"录像"，停掉定时抓帧并释放帧序列，
         // 否则 Handler 会一直持有 Activity 引用导致内存泄漏

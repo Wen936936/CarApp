@@ -18,13 +18,20 @@
         android:layout_weight="4"
         android:background="@color/bg_card">
 
-        <!-- 摄像头画面：铺满整个左侧区域，上面再叠加摇杆 -->
-        <ImageView
-            android:id="@+id/ivCamera"
+        <!-- 摄像头画面：铺满整个左侧区域，上面再叠加摇杆。
+             用 TextureView 而不是 ImageView：画面由 ExoPlayer 直接渲染进纹理，
+             缩放不再靠 ImageView 的 scaleType，而是由 VideoZoomController 维护 Matrix
+             调 setTransform()，这样才能做到 1.0x~4.0x 的连续缩放。
+             clickable=true 让控件自己参与点击判定，双指/双击手势都挂在这个控件上。
+             注意：绝对不能给它写 android:background。TextureView 重写了 setBackgroundDrawable()
+             并直接抛 UnsupportedOperationException（"TextureView doesn't support displaying
+             a background drawable"），而这个属性是在 View 构造函数里就设上去的，
+             所以一 inflate 就崩，且 aapt 编译期不报错。底色由外层 FrameLayout 的 bg_card 提供。 -->
+        <android.view.TextureView
+            android:id="@+id/videoView"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
-            android:scaleType="matrix"
-            android:background="#2A2A2A"
+            android:clickable="true"
             android:contentDescription="小车摄像头画面" />
 
         <!-- 状态提示文本：浮在画面左上角，显示最近一次指令的发送结果/连接状态 -->
@@ -65,6 +72,24 @@
             android:textSize="12sp"
             android:textStyle="bold"
             android:contentDescription="电池电压" />
+
+        <!-- 视频链路状态：浮在画面右下角，只在非"正在播放"时显示（连接中/重连中/已停止）。
+             和左上角的 tvStatus 分开：那个显示的是控制指令的发送结果，
+             两者共用一个 TextView 会互相覆盖，用户分不清哪条是视频、哪条是控制 -->
+        <TextView
+            android:id="@+id/tvVideoState"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="bottom|end"
+            android:layout_margin="12dp"
+            android:paddingStart="8dp"
+            android:paddingEnd="8dp"
+            android:paddingTop="4dp"
+            android:paddingBottom="4dp"
+            android:background="#80000000"
+            android:text="视频未连接"
+            android:textColor="#FFFFFF"
+            android:textSize="12sp" />
 
         <!-- 悬浮摇杆：固定在画面左下角，离屏幕边缘留 24dp 空隙 -->
         <io.github.controlwear.virtual.joystick.android.JoystickView
